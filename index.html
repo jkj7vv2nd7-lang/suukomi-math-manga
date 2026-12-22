@@ -613,7 +613,7 @@ body.theme-board .lesson-memo-box{background:rgba(255,255,255,0.06);}
 
 <main>
   <section id="view-reader" class="view active">
-    <div class="guide-bar" id="guideBar">👉 まずは課を1つ選んで、4コマ漫画を読んでみよう。読み上げボタンで音声も聞けるよ。<button class="btn primary small pulse-next" id="guideStartBtn">1課から始める ▶</button></div>
+    <div class="guide-bar" id="guideBar"><span>👉 まずは課を1つ選んで、4コマ漫画を読んでみよう。読み上げボタンで音声も聞けるよ。</span><button class="btn primary small pulse-next" id="guideStartBtn">1課から始める ▶</button><button class="btn small" id="globalStopBtn" type="button">⏹ 読み上げ停止</button><button class="btn small" id="voiceTestBtn" type="button">🔊 音声テスト</button><span id="appVer" style="font-size:.78em;opacity:.75">読み上げ修正版 2026-12-22</span></div>
     <div class="reader-grid">
       <aside class="sidebar">
         <div class="sidebar-head">
@@ -1016,8 +1016,8 @@ body.theme-board .lesson-memo-box{background:rgba(255,255,255,0.06);}
 
 <script>
 // ========== TEXTBOOK MATH SPEECH ENGINE (Web Speech API ja-JP) ==========
-let speechQueue = [];
-let speakingActive = false;
+let speakingActive = false, speechSeq = 0, lastCancelAt = 0;
+let liveUtterances = []; // utterance の参照保持（GCで読み上げが消える対策）
 
 function toTextbookSpeech(raw) {
   let s = raw || '';
@@ -1112,36 +1112,75 @@ function stripTags(h) {
   return d.textContent || '';
 }
 function stopSpeech() {
-  try { window.speechSynthesis.cancel(); } catch (e) {}
-  speechQueue = [];
-  speakingActive = false;
+  speakingActive = false; speechSeq++;
+  liveUtterances = [];
+  try {
+    const ss = window.speechSynthesis;
+    // 何も読んでいないときは cancel しない（直後の speak が iPhone で無音になるのを防ぐ）
+    if (ss && (ss.speaking || ss.pending)) { lastCancelAt = Date.now(); ss.cancel(); }
+  } catch (e) {}
   document.querySelectorAll('.comic-panel.speaking').forEach(el => el.classList.remove('speaking'));
   document.querySelectorAll('.say-btn.active').forEach(el => el.classList.remove('active'));
 }
-function getJaVoice() {
-  try {
-    const vs = window.speechSynthesis.getVoices();
-    return vs.find(v => /ja[-_]?JP/i.test(v.lang)) || vs.find(v => /ja/i.test(v.lang)) || null;
-  } catch (e) { return null; }
-}
-function speakOne(text, who, onEnd) {
+function speakSegments(segments, onEnd) {
+  // segments: [{text, who, onStart}] text は読み上げ辞書変換済みの文。まとまりごとに1つの utterance で、
+  // 全文をタップ直後に一括キューする（理コミで iPhone 実機確認済みの形）。
   if (!('speechSynthesis' in window)) {
     showToast('お使いのブラウザは音声読み上げに対応していません');
     if (onEnd) onEnd();
     return;
   }
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = 'ja-JP';
-  const v = getJaVoice();
-  if (v) u.voice = v;
-  // Subtle distinct voices for each anime character
-  const sp = state.speechRate || 1.0; if (who === 'aoi') { u.pitch = 1.24; u.rate = 1.04 * sp; }
-  else if (who === 'ren') { u.pitch = 0.88; u.rate = 0.96 * sp; }
-  else { u.pitch = 1.38; u.rate = 1.06 * sp; } // Pivot robot
-  u.onend = () => { if (onEnd) onEnd(); };
-  u.onerror = () => { if (onEnd) onEnd(); };
-  window.speechSynthesis.speak(u);
+  const seq = ++speechSeq;
+  const items = [];
+  segments.forEach(seg => {
+    const part = String(seg.text || '').trim();
+    if (part) items.push({ part, who: seg.who, onStart: seg.onStart });
+  });
+  if (!items.length) { if (onEnd) onEnd(); return; }
+  let finished = false;
+  const finish = () => { if (finished || seq !== speechSeq) return; finished = true; if (onEnd) onEnd(); };
+  const startAll = () => {
+    if (seq !== speechSeq) return;
+    try {
+      liveUtterances = [];
+      const sp = state.speechRate || 1.0;
+      items.forEach((it, idx) => {
+        const u = new SpeechSynthesisUtterance(it.part);
+        u.lang = 'ja-JP'; u.volume = 1;
+        // 声は明示指定しない（lang=ja-JP のみに任せる。声指定が無音再生の原因になる端末があるため）
+        if (it.who === 'aoi') { u.pitch = 1.18; u.rate = 1.04 * sp; }
+        else if (it.who === 'ren') { u.pitch = 0.95; u.rate = 0.96 * sp; }
+        else if (it.who === 'robot') { u.pitch = 1.3; u.rate = 1.06 * sp; }
+        else { u.pitch = 1.0; u.rate = sp; }
+        const segOnStart = it.onStart;
+        u.onstart = () => {
+          if (seq !== speechSeq) return;
+          if (idx === 0) showToast('🔊 読み上げ中…');
+          if (segOnStart) segOnStart();
+        };
+        u.onerror = (e) => {
+          const name = e && e.error ? e.error : '';
+          if (name && name !== 'canceled' && name !== 'interrupted' && seq === speechSeq) {
+            showToast('読み上げエラー: ' + name);
+          }
+          if (idx === items.length - 1) finish();
+        };
+        if (idx === items.length - 1) u.onend = finish;
+        liveUtterances.push(u);
+      });
+      try { if (window.speechSynthesis.paused) window.speechSynthesis.resume(); } catch (e) {}
+      liveUtterances.forEach(u => window.speechSynthesis.speak(u));
+      showToast('🔊 読み上げを開始しました');
+      const totalChars = items.map(x => x.part).join('').length;
+      const estMs = Math.max(4000, Math.round(totalChars * 320 / (sp || 1)) + 4000);
+      setTimeout(finish, estMs);
+    } catch (e) { finish(); }
+  };
+  // 割り込みで cancel した直後は 250ms 待ってから speak する（cancel 直後の speak は iPhone で無音になりやすい）
+  const wait = lastCancelAt ? 250 - (Date.now() - lastCancelAt) : 0;
+  if (wait > 0) setTimeout(startAll, wait); else startAll();
 }
+function speakOne(text, who, onEnd) { speakSegments([{ text, who }], onEnd); }
 function speakPanel(panelIdx, c) {
   stopSpeech();
   const p = c.panels[panelIdx];
@@ -1157,23 +1196,20 @@ function speakPanel(panelIdx, c) {
   });
 }
 function playAllPanels(c) {
-  stopSpeech();
-  speakingActive = true;
-  let i = 0;
-  const next = () => {
-    if (!speakingActive || i >= c.panels.length) { stopSpeech(); return; }
-    const p = c.panels[i];
-    const el = document.querySelector(`[data-pidx="${i}"]`);
-    const btn = el ? el.querySelector('.say-btn') : null;
-    document.querySelectorAll('.comic-panel.speaking').forEach(x => x.classList.remove('speaking'));
-    document.querySelectorAll('.say-btn.active').forEach(x => x.classList.remove('active'));
-    if (el) el.classList.add('speaking');
-    if (btn) btn.classList.add('active');
-    const readText = p.say || toTextbookSpeech(p.text);
-    i++;
-    speakOne(readText, p.who, () => { setTimeout(next, 220); });
-  };
-  next();
+  stopSpeech(); speakingActive = true;
+  const segments = c.panels.map((p, i) => ({
+    text: p.say || toTextbookSpeech(p.text), who: p.who,
+    onStart: () => {
+      if (!speakingActive) return;
+      document.querySelectorAll('.comic-panel.speaking').forEach(x => x.classList.remove('speaking'));
+      document.querySelectorAll('.say-btn.active').forEach(x => x.classList.remove('active'));
+      const el = document.querySelector(`[data-pidx="${i}"]`);
+      const btn = el ? el.querySelector('.say-btn') : null;
+      if (el) el.classList.add('speaking');
+      if (btn) btn.classList.add('active');
+    }
+  }));
+  speakSegments(segments, () => { if (speakingActive) stopSpeech(); });
 }
 
 // ========== EXPRESSIVE MULTI-POSE MANGA SVG ENGINE ==========
@@ -2275,7 +2311,6 @@ function renderPublishers(){
 // ========== INIT ==========
 window.addEventListener('DOMContentLoaded', () => {
   loadState();
-  if ('speechSynthesis' in window) window.speechSynthesis.onvoiceschanged = () => {};
   document.querySelectorAll('.tab-btn').forEach(b=>b.addEventListener('click',()=>switchView(b.dataset.view)));
   document.getElementById('brandHome').addEventListener('click',()=>switchView('reader'));
   document.querySelectorAll('#gradeFilter .gf-btn').forEach(b=>b.addEventListener('click',()=>{ state.gradeFilter=b.dataset.gf; document.querySelectorAll('#gradeFilter .gf-btn').forEach(x=>x.classList.toggle('active',x===b)); renderChapterList(); }));
@@ -2288,6 +2323,8 @@ window.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('[data-dpreset]').forEach(b=>b.addEventListener('click',()=>{ document.querySelectorAll('[data-dpreset]').forEach(x=>x.classList.toggle('selected',x===b)); document.getElementById('boxDataInput').value=BOX_PRESETS[b.dataset.dpreset]; renderBoxAndHist(); }));
   document.getElementById('boxCalcBtn').addEventListener('click',renderBoxAndHist);
   const gb=document.getElementById('guideStartBtn'); if(gb) gb.addEventListener('click',()=>{ state.chId=1; renderChapterList(); renderChapterStage(); document.getElementById('chapterStage')?.scrollIntoView({behavior:'smooth'}); });
+  const gst=document.getElementById('globalStopBtn'); if(gst) gst.addEventListener('click',stopSpeech);
+  const vtb=document.getElementById('voiceTestBtn'); if(vtb) vtb.addEventListener('click',()=>{ stopSpeech(); speakOne('テストです。聞こえますか。','ren'); });
   updateHUD(); renderChapterList(); renderChapterStage(); renderRoadmap(); renderLabGraph(); renderBoxAndHist(); renderPublishers();
 });
 
@@ -3088,26 +3125,74 @@ function touchStudyStreak() {
 touchStudyStreak();
 
 // Web Audio API gentle sound effects (zero external files)
+// iPhone では AudioContext が 'interrupted'（電話・Siri等の割り込み）や 'suspended' になることがあり、
+// そのまま音を予約すると無音になる。running でないときは resume してから鳴らし、
+// 次のタップ・キー操作でも復帰を試みる。
 let audioCtx = null;
+function ensureAudioCtx() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  if (!audioCtx) {
+    audioCtx = new AC();
+    try {
+      audioCtx.addEventListener('statechange', () => {
+        // 割り込み状態になったら復帰を試みる（失敗したら次のタップで再試行）
+        if (audioCtx.state === 'interrupted') resumeAudioCtx(audioCtx);
+      });
+    } catch (e) {}
+    // iOS のアンロック用に無音バッファを1回流す
+    try {
+      const buf = audioCtx.createBuffer(1, 1, 22050);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf; src.connect(audioCtx.destination); src.start(0);
+    } catch (e) {}
+  }
+  return audioCtx;
+}
+function resumeAudioCtx(ctx) {
+  if (!ctx || ctx.state === 'running') return Promise.resolve(ctx);
+  try {
+    const p = ctx.resume();
+    return (p && p.then) ? p.then(() => ctx).catch(() => ctx) : Promise.resolve(ctx);
+  } catch (e) { return Promise.resolve(ctx); }
+}
+function unlockAudioOnGesture() {
+  if (audioCtx && audioCtx.state !== 'running') resumeAudioCtx(audioCtx);
+}
+['pointerdown', 'touchend', 'keydown'].forEach(ev => {
+  try { window.addEventListener(ev, unlockAudioOnGesture, { passive: true }); } catch (e) {}
+});
 function playSFX(type) {
   if (!v5Meta.sfx) return;
   try {
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    const now = audioCtx.currentTime;
-    const tone = (freq, start, dur, vol=0.06, wave='sine') => {
-      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-      o.type = wave; o.frequency.setValueAtTime(freq, now + start);
-      g.gain.setValueAtTime(vol, now + start);
-      g.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
-      o.connect(g); g.connect(audioCtx.destination);
-      o.start(now + start); o.stop(now + start + dur);
+    const ctx = ensureAudioCtx();
+    if (!ctx) return;
+    const schedule = () => {
+      const now = ctx.currentTime + 0.01;
+      const tone = (freq, start, dur, vol=0.06, wave='sine') => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = wave; o.frequency.setValueAtTime(freq, now + start);
+        // 小型スピーカーでも聞こえるよう音量を少し上げる（上限つき）
+        g.gain.setValueAtTime(Math.min(0.18, vol * 2), now + start);
+        g.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(now + start); o.stop(now + start + dur);
+      };
+      if (type === 'pop') tone(1318.5, 0, 0.07, 0.06, 'triangle');
+      else if (type === 'flip') { tone(1318.5, 0, 0.06, 0.055, 'sine'); tone(1568, 0.05, 0.08, 0.055, 'sine'); }
+      else if (type === 'ok') { tone(1318.5, 0, 0.1, 0.07); tone(1760, 0.08, 0.22, 0.07); }
+      else if (type === 'fanfare') { tone(1318.5,0,0.1,0.07); tone(1568,0.08,0.1,0.07); tone(1760,0.16,0.12,0.07); tone(2093,0.26,0.3,0.08); }
+      else if (type === 'wrong') { tone(1318.5, 0, 0.12, 0.06, 'triangle'); tone(1046.5, 0.1, 0.18, 0.06, 'triangle'); }
     };
-    if (type === 'pop') tone(1318.5, 0, 0.07, 0.06, 'triangle');
-    else if (type === 'flip') { tone(1318.5, 0, 0.06, 0.055, 'sine'); tone(1568, 0.05, 0.08, 0.055, 'sine'); }
-    else if (type === 'ok') { tone(1318.5, 0, 0.1, 0.07); tone(1760, 0.08, 0.22, 0.07); }
-    else if (type === 'fanfare') { tone(1318.5,0,0.1,0.07); tone(1568,0.08,0.1,0.07); tone(1760,0.16,0.12,0.07); tone(2093,0.26,0.3,0.08); }
-    else if (type === 'wrong') { tone(1318.5, 0, 0.12, 0.06, 'triangle'); tone(1046.5, 0.1, 0.18, 0.06, 'triangle'); }
+    if (ctx.state === 'running') schedule();
+    else {
+      // resume 完了後に予約する。まだ復帰していなければ少し待って1回だけ再試行し、
+      // それでもだめなら鳴らさない（凍った時計に予約すると復帰時に遅れて鳴るため）
+      resumeAudioCtx(ctx).then(() => {
+        if (ctx.state === 'running') schedule();
+        else setTimeout(() => resumeAudioCtx(ctx).then(() => { if (ctx.state === 'running') schedule(); }), 200);
+      });
+    }
   } catch(e){}
 }
 
@@ -3247,33 +3332,30 @@ renderRoadmap = function() {
 // Wrap playAllPanels so theater mode auto-advances and scrolls smoothly
 const _v5OrigPlayAllPanels = playAllPanels;
 playAllPanels = function(c) {
-  stopSpeech();
-  speakingActive = true;
-  let i = 0;
-  const next = () => {
-    if (!speakingActive || i >= c.panels.length) { stopSpeech(); return; }
-    if (v5Meta.theater) {
-      v5Meta.thIdx = i;
-      const grid = document.querySelector('#chapterStage .comic-grid');
-      if (grid) {
-        grid.querySelectorAll('.comic-panel').forEach((p, idx) => p.classList.toggle('th-active', idx === i));
-        document.querySelectorAll('#thDots .th-dot').forEach((d, idx) => d.classList.toggle('active', idx === i));
-        const cnt = document.getElementById('thCounter');
-        if (cnt) cnt.textContent = `${i + 1} / ${c.panels.length}`;
+  stopSpeech(); speakingActive = true;
+  const segments = c.panels.map((p, i) => ({
+    text: p.say || toTextbookSpeech(p.text), who: p.who,
+    onStart: () => {
+      if (!speakingActive) return;
+      if (v5Meta.theater) {
+        v5Meta.thIdx = i;
+        const grid = document.querySelector('#chapterStage .comic-grid');
+        if (grid) {
+          grid.querySelectorAll('.comic-panel').forEach((el, idx) => el.classList.toggle('th-active', idx === i));
+          document.querySelectorAll('#thDots .th-dot').forEach((d, idx) => d.classList.toggle('active', idx === i));
+          const cnt = document.getElementById('thCounter');
+          if (cnt) cnt.textContent = `${i + 1} / ${c.panels.length}`;
+        }
       }
+      document.querySelectorAll('.comic-panel.speaking').forEach(x => x.classList.remove('speaking'));
+      document.querySelectorAll('.say-btn.active').forEach(x => x.classList.remove('active'));
+      const el = document.querySelector(`[data-pidx="${i}"]`);
+      const btn = el ? el.querySelector('.say-btn') : null;
+      if (el) { el.classList.add('speaking'); try { el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch(e){} }
+      if (btn) btn.classList.add('active');
     }
-    const p = c.panels[i];
-    const el = document.querySelector(`[data-pidx="${i}"]`);
-    const btn = el ? el.querySelector('.say-btn') : null;
-    document.querySelectorAll('.comic-panel.speaking').forEach(x => x.classList.remove('speaking'));
-    document.querySelectorAll('.say-btn.active').forEach(x => x.classList.remove('active'));
-    if (el) { el.classList.add('speaking'); try { el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch(e){} }
-    if (btn) btn.classList.add('active');
-    const readText = p.say || toTextbookSpeech(p.text);
-    i++;
-    speakOne(readText, p.who, () => { setTimeout(next, 240); });
-  };
-  next();
+  }));
+  speakSegments(segments, () => { if (speakingActive) stopSpeech(); });
 };
 
 // Wrap Glossary with Flashcard Mode + Grade filter
@@ -3588,9 +3670,9 @@ function enhanceLessonV8() {
         `例題、${toTextbookSpeech(c.exTitle)}。`,
         ...c.steps.map((st, i) => `ステップ${i+1}。${toTextbookSpeech(st)}`)
       ];
-      speakingActive = true;
+      stopSpeech(); speakingActive = true;
       showToast('🎧 耳から復習モード再生中（停止ボタンで終了）');
-      let ri=0; const rnext=()=>{ if(!speakingActive||ri>=fullTxt.length){ speakingActive=false; return; } speakOne(fullTxt[ri++],'ren',()=>setTimeout(rnext,200)); }; rnext();
+      speakSegments(fullTxt.map(t => ({ text: t, who: 'ren' })), () => { speakingActive = false; });
     });
     vbar.insertBefore(rb, vbar.firstChild);
   }
